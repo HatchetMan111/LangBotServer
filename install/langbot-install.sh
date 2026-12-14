@@ -255,11 +255,19 @@ PYEOF
 fi
 
 # --- Health-Check (unauthentifizierter GET /healthz, vom Upstream so vorgesehen)
-msg_info "Warte auf /healthz (Port $PORT) ..."
+# Erststart dauert gemessen ~6 Min (Importe + DB-Migrationen + Plugin-Runtime):
+# grosszuegig 10 Min warten, sonst meldet der Installer faelschlich einen Fehler,
+# waehrend der Dienst in Wahrheit noch startet.
+msg_info "Warte auf /healthz (Port $PORT, bis zu 10 Min beim Erststart) ..."
 HEALTH_OK=0
-for _ in $(seq 1 90); do
+ATTEMPT=0
+for _ in $(seq 1 300); do
+  ATTEMPT=$((ATTEMPT + 1))
   if curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/healthz" 2>/dev/null; then
     HEALTH_OK=1; break
+  fi
+  if (( ATTEMPT % 30 == 0 )); then
+    msg_info "... noch nicht bereit (Wartezeit $((ATTEMPT * 2))s, Dienststatus: $(systemctl is-active "$APP_NAME" 2>/dev/null || echo unbekannt))"
   fi
   sleep 2
 done
