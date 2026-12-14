@@ -122,10 +122,22 @@ valid_int_range() { # $1=wert $2=name $3=min $4=max
   (( 10#$1 >= $3 && 10#$1 <= $4 )) || die "$2=$1 ausserhalb des Bereichs $3-$4."
 }
 
+# Eine ID gilt als belegt, wenn ein CT existiert ODER verwaiste Volumes
+# (vm-<id>-disk-*) auf dem Ziel-Storage liegen - pct create verweigert
+# sonst mit "VM <id> already exists", obwohl pct status die ID nicht sieht.
+ct_id_taken() { # $1=ID $2=Storage (optional)
+  pct status "$1" >/dev/null 2>&1 && return 0
+  [[ -f "/etc/pve/nodes/$(hostname)/lxc/$1.conf" ]] && return 0
+  if [[ -n "${2:-}" ]]; then
+    pvesm list "$2" 2>/dev/null | grep -q ":vm-$1-disk-" && return 0
+  fi
+  return 1
+}
+
 next_free_ctid() {
   local id
   for id in $(seq 100 999); do
-    if ! pct status "$id" >/dev/null 2>&1; then echo "$id"; return 0; fi
+    if ! ct_id_taken "$id"; then echo "$id"; return 0; fi
   done
   die "Keine freie CT-ID im Bereich 100-999 gefunden."
 }
@@ -248,14 +260,15 @@ read_tty "WebUI-Port" APP_PORT "$APP_PORT"
 # --- Validierung aller Eingaben --------------------------------------------
 valid_int_range "$CTID" "Container-ID" 100 9999
 # Belegte ID ist kein Abbruchgrund (Default-Vorschlag kann durch parallel
-# angelegte CTs veralten): einfach auf die naechste freie ID hochzaehlen.
-if pct status "$CTID" >/dev/null 2>&1; then
+# angelegte CTs veralten, und verwaiste Volumes auf dem Storage sind fuer
+# pct status unsichtbar): einfach auf die naechste freie ID hochzaehlen.
+if ct_id_taken "$CTID" "$STORAGE"; then
   ORIG_CTID="$CTID"
-  while pct status "$CTID" >/dev/null 2>&1; do
+  while ct_id_taken "$CTID" "$STORAGE"; do
     CTID=$((CTID + 1))
     (( CTID <= 9999 )) || die "Keine freie CT-ID mehr (Grenze 9999 erreicht)."
   done
-  msg_warn "CT $ORIG_CTID war bereits belegt -> verwende naechste freie CT-ID: $CTID"
+  msg_warn "CT-ID $ORIG_CTID war bereits belegt (CT oder verwaistes Volume) -> verwende naechste freie CT-ID: $CTID"
 fi
 valid_int_range "$CT_MEMORY" "RAM" 2048 65536
 valid_int_range "$CT_CORES" "CPU-Kerne" 1 32

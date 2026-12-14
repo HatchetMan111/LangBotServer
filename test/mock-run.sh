@@ -52,6 +52,7 @@ Name    Type     Status   Total Used       Available        %
 local   dir      active   1000  100        900              10%
 local-lvm lvmthin active 1000  100        900              10%
 data    dir      active   1000  100        900              10%
+local-lvm:vm-131-disk-0 raw     images     4194304 100        900              10%
 EOT
 EOF
 
@@ -122,6 +123,12 @@ rc=$?
 set -e
 [[ $rc -ne 0 ]] || fail "RAM=512 haette fehlschlagen muessen"
 echo "OK: Fall 4 (RAM-Limit, exit=$rc)"
+
+# --- Fall 5: Verwaistes Volume vm-131-disk-0 auf local-lvm -> Bump auf 132 ---
+run_case "Verwaistes Volume ueberspringen" \
+  LANGBOT_CTID=131 LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp
+grep -q "pct create 132" "$LOG" || fail "Nach Volume-Bump auf 132 erstellt, stattdessen: $(grep 'pct create' "$LOG" || true)"
+echo "OK: Fall 5 (verwaistes vm-131-disk-0 -> automatisch 132)"
 
 echo
 echo "ALLE MOCK-TESTS GRUEN"
