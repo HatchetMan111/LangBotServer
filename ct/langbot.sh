@@ -300,7 +300,7 @@ CREATE_ARGS=(
   --cores "$CT_CORES"
   --memory "$CT_MEMORY"
   --swap 1024
-  --disk "${STORAGE}:${CT_DISK}"
+  --rootfs "${STORAGE}:${CT_DISK}"
   --net0 "$NET0"
   --features "nesting=1"
   --onboot 1

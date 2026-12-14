@@ -87,7 +87,7 @@ run_case "DHCP Standard" \
   LANGBOT_CTID=121 LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp
 grep -q "pct create 121 local:vztmpl/debian-12-standard" "$LOG" || fail "pct create mit 121 + debian-12 fehlt"
 grep -q -- "--unprivileged 1" "$LOG" || fail "unprivileged=1 fehlt"
-grep -q -- "--disk local-lvm:12" "$LOG" || fail "disk local-lvm:12 fehlt"
+grep -q -- "--rootfs local-lvm:12" "$LOG" || fail "rootfs local-lvm:12 fehlt"
 grep -q "ip=dhcp" "$LOG" || fail "net0 dhcp fehlt"
 grep -q -- "--hostname langbot" "$LOG" || fail "hostname fehlt"
 grep -q "pct push 121" "$LOG" || fail "pct push des In-Container-Scripts fehlt"
@@ -100,7 +100,7 @@ echo "OK: Fall 1"
 run_case "Statische IP" \
   LANGBOT_CTID=122 LANGBOT_STORAGE=data LANGBOT_IP=10.120.1.151/24 LANGBOT_GW=10.120.1.100
 grep -q "ip=10.120.1.151/24,gw=10.120.1.100" "$LOG" || fail "statisches net0 fehlt"
-grep -q -- "--disk data:12" "$LOG" || fail "disk data:12 fehlt"
+grep -q -- "--rootfs data:12" "$LOG" || fail "rootfs data:12 fehlt"
 echo "OK: Fall 2"
 
 # --- Fall 3: Belegte CT-ID muss fehlschlagen ---------------------------------
