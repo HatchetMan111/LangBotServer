@@ -30,6 +30,10 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
+# pct exec liefert einen PATH ohne /usr/local/bin - hier zuverlaessig nachziehen,
+# sonst findet command -v spaeter uv/pip-Binaries in /usr/local/bin nicht.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
+
 APP_NAME="langbot"
 APP_DIR="/opt/langbot"
 DATA_DIR="${APP_DIR}/data"
@@ -60,7 +64,10 @@ HAS_DATA=0
 [[ -f "${DATA_DIR}/config.yaml" ]] && HAS_DATA=1
 
 if [[ "$MODE" == "update" && -z "$EXISTING_VERSION" && ! -f "${APP_DIR}/main.py" ]]; then
-  die "Kein installiertes LangBot unter $APP_DIR gefunden. Erst mit MODE=install installieren."
+  # Z. B. nach einem abgebrochenen Erstinstallations-Lauf: nicht abbrechen,
+  # sondern einfach als Erstinstallation durchlaufen (idempotent).
+  msg_warn "Keine vorhandene LangBot-Installation unter $APP_DIR gefunden -> starte Erstinstallation."
+  MODE="install"
 fi
 # Reine Wiederholung von MODE=install auf vorhandener Installation = Update (Daten behalten)
 EFFECTIVE_MODE="$MODE"
@@ -100,13 +107,17 @@ apt-get install -y --no-install-recommends \
   build-essential libffi-dev libssl-dev >/dev/null
 msg_ok "apt-Pakete installiert."
 
-if ! command -v uv >/dev/null 2>&1; then
+UV_BIN="$(command -v uv || true)"
+[[ -x /usr/local/bin/uv ]] && UV_BIN=/usr/local/bin/uv
+if [[ -z "$UV_BIN" ]]; then
   msg_info "Installiere uv per pip (systemweit, fuer den Dienst-User nutzbar) ..."
   python3 -m pip install --no-cache-dir --break-system-packages -q uv \
-    || python3 -m pip install --no-cache-dir -q uv
+    || python3 -m pip install --no-cache-dir uv
+  UV_BIN="$(command -v uv || true)"
+  [[ -x /usr/local/bin/uv ]] && UV_BIN=/usr/local/bin/uv
 fi
-command -v uv >/dev/null 2>&1 || die "uv nicht gefunden."
-msg_info "uv: $(uv --version)"
+[[ -n "$UV_BIN" && -x "$UV_BIN" ]] || die "uv nicht gefunden (weder im PATH noch /usr/local/bin/uv)."
+msg_info "uv: $($UV_BIN --version) ($UV_BIN)"
 
 # --- Dienst-User -------------------------------------------------------------
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
@@ -166,7 +177,7 @@ chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR" "$SERVICE_HOME"
 # --- Python-Abhaengigkeiten synchronisieren ----------------------------------
 msg_info "Synchronisiere Python-Abhaengigkeiten mit uv (kann einige Minuten dauern) ..."
 su -s /bin/bash "$SERVICE_USER" -c \
-  "cd '$APP_DIR' && HOME='$SERVICE_HOME' UV_NO_PROGRESS=1 uv sync --no-progress" \
+  "cd '$APP_DIR' && HOME='$SERVICE_HOME' UV_NO_PROGRESS=1 $UV_BIN sync --no-progress" \
   || die "uv sync fehlgeschlagen."
 [[ -x "${APP_DIR}/.venv/bin/python" ]] || die ".venv/bin/python fehlt nach uv sync."
 printf '%s\n' "$TAG" > "${APP_DIR}/.installed-version"
