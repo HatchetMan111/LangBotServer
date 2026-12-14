@@ -84,7 +84,9 @@ resolve_release() {
     json="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${tag}")" \
       || die "Release $tag bei $UPSTREAM_REPO nicht gefunden."
   else
-    msg_info "Ermittle neueste stabile LangBot-Version (${API_LATEST}) ..."
+    # Logs auf stderr: stdout dieser Funktion wird vom Aufrufer als
+    # "TAG\nURL" geparst und darf nicht mit Log-Zeilen vermischt werden.
+    msg_info "Ermittle neueste stabile LangBot-Version (${API_LATEST}) ..." >&2
     json="$(curl -fsSL "$API_LATEST")" \
       || die "Konnte neueste Version nicht von GitHub laden."
     tag="$(jq -r .tag_name <<<"$json")"
@@ -129,7 +131,9 @@ mkdir -p "$SERVICE_HOME"
 chown "$SERVICE_USER:$SERVICE_USER" "$SERVICE_HOME"
 
 # --- Release laden + Struktur pruefen ---------------------------------------
-read -r TAG ZIP_URL < <(resolve_release)
+{ read -r TAG; read -r ZIP_URL; } < <(resolve_release)
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] || die "Version konnte nicht ermittelt werden (TAG='$TAG')."
+[[ "$ZIP_URL" == https://* ]] || die "Download-URL konnte nicht ermittelt werden (ZIP_URL='$ZIP_URL')."
 msg_info "LangBot-Version: ${TAG} (bisher: ${EXISTING_VERSION:-keine})"
 if [[ "$EFFECTIVE_MODE" == "update" && -n "$EXISTING_VERSION" && "$EXISTING_VERSION" == "$TAG" && -z "$PINNED_VERSION" ]]; then
   msg_ok "Bereits auf der neuesten Version ($TAG). Nichts zu tun."
