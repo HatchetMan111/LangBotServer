@@ -180,8 +180,11 @@ chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR" "$SERVICE_HOME"
 
 # --- Python-Abhaengigkeiten synchronisieren ----------------------------------
 msg_info "Synchronisiere Python-Abhaengigkeiten mit uv (kann einige Minuten dauern) ..."
+# WICHTIG: Python explizit pinnen. uv waehlt sonst das neueste erlaubte
+# CPython (z. B. 3.15) - dafuer haben manche Deps (onnxruntime) noch keine
+# Wheels. 3.12 hat die breiteste Wheel-Abdeckung und erfuellt >=3.11.5,<4.0.
 su -s /bin/bash "$SERVICE_USER" -c \
-  "cd '$APP_DIR' && HOME='$SERVICE_HOME' UV_NO_PROGRESS=1 $UV_BIN sync --no-progress" \
+  "cd '$APP_DIR' && HOME='$SERVICE_HOME' UV_NO_PROGRESS=1 $UV_BIN sync --python 3.12 --no-progress" \
   || die "uv sync fehlgeschlagen."
 [[ -x "${APP_DIR}/.venv/bin/python" ]] || die ".venv/bin/python fehlt nach uv sync."
 printf '%s\n' "$TAG" > "${APP_DIR}/.installed-version"
