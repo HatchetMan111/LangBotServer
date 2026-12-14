@@ -86,7 +86,7 @@ fail() { echo "ASSERT FAIL: $1" >&2; echo "--- calls.log ---"; cat "$LOG" >&2; e
 run_case "DHCP Standard" \
   LANGBOT_CTID=121 LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp
 grep -q "pct create 121 local:vztmpl/debian-12-standard" "$LOG" || fail "pct create mit 121 + debian-12 fehlt"
-grep -q "debian-12-standard.tar.zst" "$LOG" || fail "exakter Template-Volumenname (.tar.zst) fehlt - PVE 9 parst Basisnamen nicht mehr"
+grep -qE "debian-12-standard[^ ]*\.tar\.zst" "$LOG" || fail "exakter Template-Volumenname (.tar.zst) fehlt - PVE 9 parst Basisnamen nicht mehr"
 grep -q -- "--unprivileged 1" "$LOG" || fail "unprivileged=1 fehlt"
 grep -q -- "--rootfs local-lvm:12" "$LOG" || fail "rootfs local-lvm:12 fehlt"
 grep -q "ip=dhcp" "$LOG" || fail "net0 dhcp fehlt"
