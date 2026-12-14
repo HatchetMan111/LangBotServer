@@ -39,7 +39,7 @@ echo "pveam $*" >> "$MOCK_LOG"
 case "$1" in
   update) exit 0 ;;
   available) echo "  debian-12-standard  150MB" ;;
-  list) echo "  local:vztmpl/debian-12-standard.tar.zst" ;;
+  list) printf 'NAME                                                         SIZE  \nlocal:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst        118.00MB\n' ;;
   download) exit 0 ;;
 esac
 EOF
@@ -86,6 +86,7 @@ fail() { echo "ASSERT FAIL: $1" >&2; echo "--- calls.log ---"; cat "$LOG" >&2; e
 run_case "DHCP Standard" \
   LANGBOT_CTID=121 LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp
 grep -q "pct create 121 local:vztmpl/debian-12-standard" "$LOG" || fail "pct create mit 121 + debian-12 fehlt"
+grep -q "debian-12-standard.tar.zst" "$LOG" || fail "exakter Template-Volumenname (.tar.zst) fehlt - PVE 9 parst Basisnamen nicht mehr"
 grep -q -- "--unprivileged 1" "$LOG" || fail "unprivileged=1 fehlt"
 grep -q -- "--rootfs local-lvm:12" "$LOG" || fail "rootfs local-lvm:12 fehlt"
 grep -q "ip=dhcp" "$LOG" || fail "net0 dhcp fehlt"

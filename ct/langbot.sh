@@ -294,6 +294,12 @@ if ! pveam list local 2>/dev/null | grep -q "$TEMPLATE"; then
   msg_info "Lade LXC-Template '$TEMPLATE' herunter (kann einige Minuten dauern) ..."
   pveam download local "$TEMPLATE"
 fi
+# PVE 9 verlangt den EXAKTEN Volumenamen inkl. Suffix, z. B.
+# local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst - der Basisname
+# allein ("vztmpl/debian-12-standard") wird nicht mehr geparst.
+TEMPLATE_VOLUME="$(pveam list local 2>/dev/null | awk 'NR>1 {print $1}' | grep -F "$TEMPLATE" | head -n1 || true)"
+[[ -n "$TEMPLATE_VOLUME" ]] || TEMPLATE_VOLUME="local:vztmpl/${TEMPLATE}"
+msg_info "Template-Volume: $TEMPLATE_VOLUME"
 
 # PVE 9 kennt kein --ostype l26 mehr: gueltig sind Distro-Namen (debian, ubuntu, ...).
 # Aus dem Template-Namen ableiten (debian-12-standard -> debian).
@@ -319,7 +325,7 @@ CREATE_ARGS=(
 if [[ -n "$DNS" ]]; then CREATE_ARGS+=(--nameserver "$DNS"); fi
 
 msg_info "Erstelle LXC-Container $CTID ..."
-pct create "$CTID" "local:vztmpl/${TEMPLATE}" "${CREATE_ARGS[@]}"
+pct create "$CTID" "$TEMPLATE_VOLUME" "${CREATE_ARGS[@]}"
 
 msg_info "Starte Container und warte auf Netzwerk ..."
 pct start "$CTID"
