@@ -295,6 +295,14 @@ if ! pveam list local 2>/dev/null | grep -q "$TEMPLATE"; then
   pveam download local "$TEMPLATE"
 fi
 
+# PVE 9 kennt kein --ostype l26 mehr: gueltig sind Distro-Namen (debian, ubuntu, ...).
+# Aus dem Template-Namen ableiten (debian-12-standard -> debian).
+OSTYPE="${TEMPLATE%%-*}"
+case "$OSTYPE" in
+  debian|ubuntu|devuan|centos|fedora|opensuse|archlinux|alpine|gentoo|nixos) ;;
+  *) OSTYPE="unmanaged" ;;
+esac
+
 CREATE_ARGS=(
   --hostname "$APP_NAME"
   --cores "$CT_CORES"
@@ -305,7 +313,7 @@ CREATE_ARGS=(
   --features "nesting=1"
   --onboot 1
   --unprivileged "$UNPRIVILEGED"
-  --ostype l26
+  --ostype "$OSTYPE"
   --description "LangBot (IM-Bot-Plattform, nativ/systemd, Port $APP_PORT)"
 )
 if [[ -n "$DNS" ]]; then CREATE_ARGS+=(--nameserver "$DNS"); fi
