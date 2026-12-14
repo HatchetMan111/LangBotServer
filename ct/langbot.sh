@@ -247,7 +247,16 @@ read_tty "WebUI-Port" APP_PORT "$APP_PORT"
 
 # --- Validierung aller Eingaben --------------------------------------------
 valid_int_range "$CTID" "Container-ID" 100 9999
-pct status "$CTID" >/dev/null 2>&1 && die "CT $CTID ist bereits belegt."
+# Belegte ID ist kein Abbruchgrund (Default-Vorschlag kann durch parallel
+# angelegte CTs veralten): einfach auf die naechste freie ID hochzaehlen.
+if pct status "$CTID" >/dev/null 2>&1; then
+  ORIG_CTID="$CTID"
+  while pct status "$CTID" >/dev/null 2>&1; do
+    CTID=$((CTID + 1))
+    (( CTID <= 9999 )) || die "Keine freie CT-ID mehr (Grenze 9999 erreicht)."
+  done
+  msg_warn "CT $ORIG_CTID war bereits belegt -> verwende naechste freie CT-ID: $CTID"
+fi
 valid_int_range "$CT_MEMORY" "RAM" 2048 65536
 valid_int_range "$CT_CORES" "CPU-Kerne" 1 32
 valid_int_range "$CT_DISK" "Disk" 8 500

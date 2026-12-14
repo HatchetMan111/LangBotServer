@@ -105,17 +105,13 @@ grep -q "ip=10.120.1.151/24,gw=10.120.1.100" "$LOG" || fail "statisches net0 feh
 grep -q -- "--rootfs data:12" "$LOG" || fail "rootfs data:12 fehlt"
 echo "OK: Fall 2"
 
-# --- Fall 3: Belegte CT-ID muss fehlschlagen ---------------------------------
-set +e
-: > "$LOG"
-env -i PATH="$PATH" HOME="$HOME" MOCK_LOG="$LOG" MOCK_ROOT=1 \
-  LANGBOT_CTID=120 LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp \
-  bash "$ROOT/ct/langbot.sh" </dev/null > "$TMP/out3.log" 2>&1
-rc=$?
-set -e
-[[ $rc -ne 0 ]] || fail "Belegte CT-ID 120 haette fehlschlagen muessen"
-grep -q "bereits belegt" "$TMP/out3.log" || fail "Fehlermeldung 'bereits belegt' fehlt"
-echo "OK: Fall 3 (belegte ID abgelehnt, exit=$rc)"
+# --- Fall 3: Belegte CT-ID -> automatisch naechste freie (120 belegt -> 121) --
+run_case "Belegte CT-ID auto-bumpen" \
+  LANGBOT_CTID=120 LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp
+grep -q "pct create 121" "$LOG" || fail "Nach Bump auf 121 erstellt, stattdessen: $(grep 'pct create' "$LOG" || true)"
+sed -E 's/\x1B\[[0-9;]*m//g' "$TMP/out.log" > "$TMP/out3.clean.log"
+grep -q "bereits belegt.*naechste freie CT-ID: 121" "$TMP/out3.clean.log" || fail "Bump-Warnung fehlt"
+echo "OK: Fall 3 (belegte ID 120 -> automatisch 121)"
 
 # --- Fall 4: RAM unter Minimum muss fehlschlagen ------------------------------
 set +e
