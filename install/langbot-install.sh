@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# LangBot - In-Container-Installer (laeuft als root IM LXC).
+# Wird vom Host-Script ct/langbot.sh per pct push + pct exec gestartet,
+# kann aber auch direkt im CT ausgefuehrt werden.
+#
+#   Installieren:  MODE=install bash langbot-install.sh
+#   Update:        MODE=update  bash langbot-install.sh
+#                  (oder spaeter: /usr/local/sbin/langbot-update)
+#
+# Was das Script tut (nativ, KEIN Docker):
+#   1. apt-Abhaengigkeiten installieren (python3, build-essential, jq, ...)
+#   2. Offizielles LangBot-Release-ZIP vom Upstream GitHub-Repo
+#      langbot-app/LangBot laden (neueste stabile Version, oder die in
+#      LANGBOT_VERSION gepinnte) und nach /opt/langbot entpacken.
+#      Es wird kein fremdes Script per Pipe ausgefuehrt - nur das
+#      Release-Artefakt, dessen Struktur (main.py/pyproject.toml) geprueft
+#      wird, bevor es uebernommen wird.
+#   3. Abhaengigkeiten mit uv synchronisieren (als Dienst-User "langbot").
+#      uv wird per pip installiert (Debian-Paket "uv" gibt es in bookworm
+#      nicht zuverlaessig). Hinweis: Debian 12 bringt Python 3.11.2 mit,
+#      LangBot verlangt >=3.11.5 - uv laedt dann selbststaendig einen
+#      passenden Managed-Python-Interpreter herunter. Normal.
+#   4. systemd-Dienst "langbot" einrichten (Autostart bei CT-Boot),
+#      starten und /healthz pruefen.
+#   5. Beim Update: vorher Backup von /opt/langbot/data nach
+#      /opt/langbot/backups/data-<timestamp>.tar.gz, Daten werden behalten.
+#
+# Daten (Konfig, DB, Plugins, API-Keys!) liegen in /opt/langbot/data.
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+APP_NAME="langbot"
+APP_DIR="/opt/langbot"
+DATA_DIR="${APP_DIR}/data"
+BACKUP_DIR="${APP_DIR}/backups"
+SERVICE_USER="langbot"
+SERVICE_HOME="/var/lib/langbot"
+PORT="${LANGBOT_PORT:-5300}"
+PINNED_VERSION="${LANGBOT_VERSION:-}"
+MODE="${MODE:-install}"
+if [[ "$(basename "$0")" == "langbot-update" ]]; then MODE="update"; fi
+UPSTREAM_REPO="langbot-app/LangBot"
+API_LATEST="https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest"
+
+C_RESET=$'\033[0m'; C_RED=$'\033[31m'; C_GREEN=$'\033[32m'
+C_YELLOW=$'\033[33m'; C_BLUE=$'\033[34m'; C_BOLD=$'\033[1m'
+msg_info()  { printf '%s==>%s %s\n' "$C_BLUE"   "$C_RESET" "$*"; }
+msg_ok()    { printf '%s OK %s%s\n' "$C_GREEN"  "$C_RESET" "$*"; }
+msg_warn()  { printf '%sWARN%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+msg_error() { printf '%sERR %s%s\n' "$C_RED"    "$C_RESET" "$*" >&2; }
+die() { msg_error "$1"; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "Bitte als root im Container ausfuehren."
+[[ "$MODE" == "install" || "$MODE" == "update" ]] || die "MODE muss install oder update sein: '$MODE'"
+
+EXISTING_VERSION=""
+[[ -f "${APP_DIR}/.installed-version" ]] && EXISTING_VERSION="$(cat "${APP_DIR}/.installed-version" || true)"
+HAS_DATA=0
+[[ -f "${DATA_DIR}/config.yaml" ]] && HAS_DATA=1
+
+if [[ "$MODE" == "update" && -z "$EXISTING_VERSION" && ! -f "${APP_DIR}/main.py" ]]; then
+  die "Kein installiertes LangBot unter $APP_DIR gefunden. Erst mit MODE=install installieren."
+fi
+# Reine Wiederholung von MODE=install auf vorhandener Installation = Update (Daten behalten)
+EFFECTIVE_MODE="$MODE"
+if [[ "$MODE" == "install" && "$HAS_DATA" == 1 ]]; then
+  msg_warn "Vorhandene Installation mit Daten gefunden -> laeuft als Update, Daten werden behalten."
+  EFFECTIVE_MODE="update"
+fi
+
+# --- Version + Download-URL vom offiziellen Upstream ermitteln -------------
+resolve_release() {
+  local json tag asset_url
+  if [[ -n "$PINNED_VERSION" ]]; then
+    tag="$PINNED_VERSION"; [[ "$tag" == v* ]] || tag="v${tag}"
+    json="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${tag}")" \
+      || die "Release $tag bei $UPSTREAM_REPO nicht gefunden."
+  else
+    msg_info "Ermittle neueste stabile LangBot-Version (${API_LATEST}) ..."
+    json="$(curl -fsSL "$API_LATEST")" \
+      || die "Konnte neueste Version nicht von GitHub laden."
+    tag="$(jq -r .tag_name <<<"$json")"
+  fi
+  [[ -n "$tag" && "$tag" != "null" ]] || die "Keine Version ermittelt."
+  asset_url="$(jq -r '.assets[] | select(.name | test("-all\\.zip$")) | .browser_download_url' <<<"$json" | head -n1)"
+  if [[ -z "$asset_url" || "$asset_url" == "null" ]]; then
+    asset_url="https://github.com/${UPSTREAM_REPO}/releases/download/${tag}/langbot-${tag}-all.zip"
+  fi
+  printf '%s\n%s\n' "$tag" "$asset_url"
+}
+
+# --- Abhaengigkeiten ---------------------------------------------------------
+msg_info "Installiere System-Abhaengigkeiten (apt) ..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y >/dev/null
+apt-get install -y --no-install-recommends \
+  ca-certificates curl unzip tar rsync jq git \
+  python3 python3-venv python3-pip \
+  build-essential libffi-dev libssl-dev >/dev/null
+msg_ok "apt-Pakete installiert."
+
+if ! command -v uv >/dev/null 2>&1; then
+  msg_info "Installiere uv per pip (systemweit, fuer den Dienst-User nutzbar) ..."
+  python3 -m pip install --no-cache-dir --break-system-packages -q uv \
+    || python3 -m pip install --no-cache-dir -q uv
+fi
+command -v uv >/dev/null 2>&1 || die "uv nicht gefunden."
+msg_info "uv: $(uv --version)"
+
+# --- Dienst-User -------------------------------------------------------------
+if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+  msg_info "Lege System-User '$SERVICE_USER' an ..."
+  useradd --system --create-home --home-dir "$SERVICE_HOME" \
+    --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+mkdir -p "$SERVICE_HOME"
+chown "$SERVICE_USER:$SERVICE_USER" "$SERVICE_HOME"
+
+# --- Release laden + Struktur pruefen ---------------------------------------
+read -r TAG ZIP_URL < <(resolve_release)
+msg_info "LangBot-Version: ${TAG} (bisher: ${EXISTING_VERSION:-keine})"
+if [[ "$EFFECTIVE_MODE" == "update" && -n "$EXISTING_VERSION" && "$EXISTING_VERSION" == "$TAG" && -z "$PINNED_VERSION" ]]; then
+  msg_ok "Bereits auf der neuesten Version ($TAG). Nichts zu tun."
+  exit 0
+fi
+
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$WORKDIR"' EXIT
+STAGE="${WORKDIR}/stage"
+mkdir -p "$STAGE"
+
+msg_info "Lade Release-Artefakt herunter: $ZIP_URL"
+curl -fSL --progress-bar "$ZIP_URL" -o "${WORKDIR}/langbot.zip"
+msg_info "Entpacke nach Staging ..."
+unzip -q "${WORKDIR}/langbot.zip" -d "$STAGE"
+# Das "all.zip" entpackt flach (kein Top-Level-Ordner); falls es doch einen
+# Top-Level-Ordner gibt, eine Ebene tiefer suchen.
+[[ -f "${STAGE}/main.py" ]] || STAGE="$(dirname "$(find "$STAGE" -maxdepth 3 -name main.py | head -n1)")"
+[[ -n "$STAGE" && -f "${STAGE}/main.py" && -f "${STAGE}/pyproject.toml" ]] \
+  || die "Unerwartete Release-Struktur: main.py/pyproject.toml fehlen im Artefakt. Abbruch, nichts ueberschrieben."
+msg_ok "Release-Struktur geprueft (main.py + pyproject.toml vorhanden)."
+
+# --- Backup der Daten (nur Update) -------------------------------------------
+if [[ "$EFFECTIVE_MODE" == "update" && "$HAS_DATA" == 1 ]]; then
+  mkdir -p "$BACKUP_DIR"
+  TS="$(date +%Y%m%d-%H%M%S)"
+  BACKUP_FILE="${BACKUP_DIR}/data-${TS}.tar.gz"
+  msg_info "Sichere Daten nach $BACKUP_FILE ..."
+  tar -czf "$BACKUP_FILE" -C "$APP_DIR" data
+  msg_ok "Backup erstellt."
+fi
+
+# --- Code uebernehmen (data/ und .venv/ bleiben unangetastet) ----------------
+msg_info "Uebernehme Code nach $APP_DIR (data/ bleibt erhalten) ..."
+mkdir -p "$APP_DIR"
+systemctl stop "$APP_NAME" >/dev/null 2>&1 || true
+rsync -a --delete \
+  --exclude 'data/' --exclude '.venv/' --exclude 'backups/' --exclude '.installed-version' \
+  "${STAGE}/" "${APP_DIR}/"
+mkdir -p "$DATA_DIR" "$BACKUP_DIR"
+# .venv wird von uv sync neu gebaut; alte Reste koennten brechen -> entfernen
+rm -rf "${APP_DIR}/.venv"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR" "$SERVICE_HOME"
+
+# --- Python-Abhaengigkeiten synchronisieren ----------------------------------
+msg_info "Synchronisiere Python-Abhaengigkeiten mit uv (kann einige Minuten dauern) ..."
+su -s /bin/bash "$SERVICE_USER" -c \
+  "cd '$APP_DIR' && HOME='$SERVICE_HOME' UV_NO_PROGRESS=1 uv sync --no-progress" \
+  || die "uv sync fehlgeschlagen."
+[[ -x "${APP_DIR}/.venv/bin/python" ]] || die ".venv/bin/python fehlt nach uv sync."
+printf '%s\n' "$TAG" > "${APP_DIR}/.installed-version"
+chown "$SERVICE_USER:$SERVICE_USER" "${APP_DIR}/.installed-version"
+
+# --- systemd-Dienst ------------------------------------------------------------
+msg_info "Richte systemd-Dienst '$APP_NAME' ein ..."
+cat > "/etc/systemd/system/${APP_NAME}.service" <<EOF
+[Unit]
+Description=LangBot (IM-Bot-Plattform)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${APP_DIR}
+ExecStart=${APP_DIR}/.venv/bin/python main.py
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+# Bewusst keine harte Sandbox: LangBot spawnt Plugin-Subprozesse selbst.
+# Die optionale Box-Code-Sandbox (Docker-Socket) ist im LXC deaktiviert
+# bzw. wird vom Core verwaltet - gar nicht erst aktivieren (s. README).
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable "$APP_NAME" >/dev/null
+systemctl restart "$APP_NAME"
+
+# --- Optional: abweichender Port (nur Install, best-effort) -------------------
+if [[ "$EFFECTIVE_MODE" == "install" && "$PORT" != "5300" ]]; then
+  msg_info "Port $PORT gewuenscht (Upstream-Default 5300) - warte auf erste Config-Erzeugung ..."
+  for _ in $(seq 1 60); do
+    [[ -f "${DATA_DIR}/config.yaml" ]] && break
+    curl -fsS "http://127.0.0.1:5300/healthz" >/dev/null 2>&1 || true
+    sleep 2
+  done
+  if [[ -f "${DATA_DIR}/config.yaml" ]]; then
+    systemctl stop "$APP_NAME" >/dev/null 2>&1 || true
+    if "${APP_DIR}/.venv/bin/python" - "$DATA_DIR/config.yaml" "$PORT" <<'PYEOF'
+import sys, yaml
+path, port = sys.argv[1], int(sys.argv[2])
+with open(path) as f:
+    cfg = yaml.safe_load(f) or {}
+api = cfg.get("api")
+if isinstance(api, dict) and "port" in api:
+    api["port"] = port
+    with open(path, "w") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+    sys.exit(0)
+sys.exit(1)
+PYEOF
+    then
+      msg_ok "api.port auf $PORT gesetzt."
+    else
+      msg_warn "api.port in config.yaml nicht gefunden - Port bleibt 5300. Manuell in $DATA_DIR/config.yaml anpassen."
+      PORT=5300
+    fi
+    systemctl start "$APP_NAME"
+  else
+    msg_warn "config.yaml wurde nicht erzeugt - Port bleibt beim Default 5300. Gewuenscht war $PORT."
+    PORT=5300
+  fi
+fi
+
+# --- Health-Check (unauthentifizierter GET /healthz, vom Upstream so vorgesehen)
+msg_info "Warte auf /healthz (Port $PORT) ..."
+HEALTH_OK=0
+for _ in $(seq 1 90); do
+  if curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/healthz" 2>/dev/null; then
+    HEALTH_OK=1; break
+  fi
+  sleep 2
+done
+if [[ "$HEALTH_OK" != 1 ]]; then
+  msg_error "LangBot antwortet nicht auf /healthz (Port $PORT)."
+  msg_error "Logs: journalctl -u $APP_NAME -n 80 --no-pager"
+  systemctl status "$APP_NAME" --no-pager || true
+  exit 1
+fi
+msg_ok "LangBot laeuft (Version $TAG, /healthz OK)."
+
+# --- Update-Skript im CT hinterlassen ----------------------------------------
+if [[ -f "$0" ]]; then
+  install -m 0755 "$0" /usr/local/sbin/langbot-update >/dev/null 2>&1 || true
+fi
+
+IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+printf '\n%s============================================================%s\n' "$C_BOLD" "$C_RESET"
+if [[ "$EFFECTIVE_MODE" == "update" ]]; then
+  printf '  %sLangBot aktualisiert: %s -> %s%s\n' "$C_GREEN" "${EXISTING_VERSION:-?}" "$TAG" "$C_RESET"
+else
+  printf '  %sLangBot installiert (Version %s).%s\n' "$C_GREEN" "$TAG" "$C_RESET"
+fi
+printf '  Web-UI : http://%s:%s\n' "${IP:-<CT-IP>}" "$PORT"
+printf '  Dienst : systemctl status langbot | journalctl -u langbot -f\n'
+printf '  Update : /usr/local/sbin/langbot-update\n'
+printf '  Daten  : %s (Backup vor diesem Update: %s)\n' "$DATA_DIR" "${BACKUP_FILE:-keins}"
+printf '============================================================\n'
+if [[ "$EFFECTIVE_MODE" == "install" ]]; then
+  printf 'Beim ersten Aufruf der Web-UI legst du den Admin-Account an (kein Default-Passwort).\n'
+fi
