@@ -80,12 +80,15 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/LangBotSer
    - lädt das **offizielle Release-ZIP** `langbot-vX.Y.Z-all.zip` von
      `github.com/langbot-app/LangBot` (neueste stabile Version) und prüft die
      Struktur (`main.py` + `pyproject.toml`), bevor etwas übernommen wird;
-   - synchronisiert die Abhängigkeiten mit `uv sync --python 3.12` als
-     Dienst-User `langbot` (Python 3.12 hat die breiteste Wheel-Abdeckung);
+   - synchronisiert die Abhängigkeiten mit `uv sync --python 3.12 --no-dev`
+     als Dienst-User `langbot` (Python 3.12 hat die breiteste Wheel-Abdeckung;
+     `--no-dev` lässt ruff/mypy/pytest & Co. weg; bis zu 3 Versuche bei
+     Download-Timeouts);
    - legt den systemd-Dienst `langbot` an (`enable` + `restart`) mit
      Autostart bei CT-Boot;
-   - wartet bis zu 15 Minuten auf `GET /healthz` (Erststart dauert gemessen
-     ~5–6 Minuten: Importe, DB-Migrationen, Plugin-Runtime — das ist normal);
+   - wartet bis zu 15 Minuten auf `GET /healthz` (Erststart dauert je nach
+     Maschine von ~30 Sekunden bis zu einigen Minuten: Importe,
+     DB-Migrationen, Plugin-Runtime);
    - hinterlässt `/usr/local/sbin/langbot-update` für spätere Updates.
 5. Verifiziert Service + `/healthz` vom Host aus und zeigt die Zusammenfassung
    mit Web-UI-URL, CT-ID, Log- und Update-Befehl.
@@ -163,9 +166,10 @@ vor, falls vorhanden.
   Der Core läuft ohne Box weiter (Code-Ausführungstools der Sandbox sind
   dann aus, Chat/Agent/Workflows/Plugins funktionieren). Wer die Sandbox
   unbedingt braucht: kleine QEMU-VM statt LXC.
-- **Erster Start dauert ~5–6 Minuten** (Importe, DB-Migrationen,
-  Plugin-Runtime). Der Installer wartet bis zu 15 Minuten auf `/healthz` —
-  nicht abbrechen, solange der Dienst `active (running)` ist.
+- **Erster Start dauert je nach Maschine ~30 Sekunden bis mehrere Minuten**
+  (Importe, DB-Migrationen, Plugin-Runtime). Der Installer wartet bis zu
+  15 Minuten auf `/healthz` — nicht abbrechen, solange der Dienst
+  `active (running)` ist.
 - **Python-Version:** Der Installer pinnt `uv sync --python 3.12` (uv lädt
   sich dafür selbstständig CPython 3.12 herunter, braucht ausgehendes Netz).
   Ohne Pin wählt uv das neueste erlaubte Python (3.15) — dafür haben manche

@@ -203,9 +203,21 @@ msg_info "Synchronisiere Python-Abhaengigkeiten mit uv (kann einige Minuten daue
 # WICHTIG: Python explizit pinnen. uv waehlt sonst das neueste erlaubte
 # CPython (z. B. 3.15) - dafuer haben manche Deps (onnxruntime) noch keine
 # Wheels. 3.12 hat die breiteste Wheel-Abdeckung und erfuellt >=3.11.5,<4.0.
-su -s /bin/bash "$SERVICE_USER" -c \
-  "cd '$APP_DIR' && HOME='$SERVICE_HOME' UV_NO_PROGRESS=1 $UV_BIN sync --python 3.12 --no-progress" \
-  || die "uv sync fehlgeschlagen."
+# --no-dev: ruff/mypy/pytest/moto/hypothesis sind reine Entwickler-Tools und
+# werden zur Laufzeit nicht gebraucht (spart ~50 MB Download + Zeit).
+# Retry: downloads von files.pythonhosted.org koennen gelegentlich in
+# Timeouts laufen -> bis zu 3 Versuche.
+UV_SYNC_OK=0
+for ATTEMPT in 1 2 3; do
+  if su -s /bin/bash "$SERVICE_USER" -c \
+       "cd '$APP_DIR' && HOME='$SERVICE_HOME' UV_NO_PROGRESS=1 UV_HTTP_TIMEOUT=60 $UV_BIN sync --python 3.12 --no-dev --no-progress"; then
+    UV_SYNC_OK=1
+    break
+  fi
+  msg_warn "uv sync fehlgeschlagen (Versuch $ATTEMPT/3) - neuer Versuch in 10s ..."
+  sleep 10
+done
+[[ "$UV_SYNC_OK" == 1 ]] || die "uv sync fehlgeschlagen (nach 3 Versuchen)."
 [[ -x "${APP_DIR}/.venv/bin/python" ]] || die ".venv/bin/python fehlt nach uv sync."
 printf '%s\n' "$TAG" > "${APP_DIR}/.installed-version"
 chown "$SERVICE_USER:$SERVICE_USER" "${APP_DIR}/.installed-version"
