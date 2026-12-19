@@ -14,18 +14,30 @@ LOG="$TMP/calls.log"; : > "$LOG"
 cat > "$TMP/bin/pct" <<'EOF'
 #!/usr/bin/env bash
 echo "pct $*" >> "$MOCK_LOG"
+STATE="$(dirname "$MOCK_LOG")/state"; mkdir -p "$STATE"
 case "$1" in
   status)
     # CT 120 gilt als belegt; CT 104 ist ein bestehender langbot-Container
     # (abschaltbar mit MOCK_EXISTING=0 fuer den Frisch-Install-Test)
-    if [[ "${MOCK_EXISTING:-1}" == "1" && "$2" == "104" ]]; then echo "status: running"; exit 0; fi
+    if [[ "${MOCK_EXISTING:-1}" == "1" && "$2" == "104" && ! -f "$STATE/destroyed-104" ]]; then
+      if [[ -f "$STATE/stopped-104" ]]; then echo "status: stopped"; else echo "status: running"; fi
+      exit 0
+    fi
     [[ "$2" == "120" ]] && exit 0 || exit 1 ;;
   list)
     printf 'VMID       Status     Lock         Name\n'
-    [[ "${MOCK_EXISTING:-1}" == "1" ]] && printf '104        running                 langbot\n' ;;
+    [[ "${MOCK_EXISTING:-1}" == "1" && ! -f "$STATE/destroyed-104" ]] && printf '104        running                 langbot\n' ;;
   config)
-    if [[ "${MOCK_EXISTING:-1}" == "1" && "$2" == "104" ]]; then echo "hostname: langbot"; else echo "hostname: somethingelse"; fi ;;
-  create|start|destroy|push) exit 0 ;;
+    if [[ "${MOCK_EXISTING:-1}" == "1" && "$2" == "104" && ! -f "$STATE/destroyed-104" ]]; then echo "hostname: langbot"; else echo "hostname: somethingelse"; fi ;;
+  stop|shutdown) touch "$STATE/stopped-$2"; exit 0 ;;
+  start) rm -f "$STATE/stopped-$2"; exit 0 ;;
+  destroy)
+    # Wie echtes pct: laufenden Container nicht zerstoeren
+    if [[ "$2" == "104" && ! -f "$STATE/stopped-104" ]]; then
+      echo "unable to destroy CT $2 - container is running" >&2; exit 255
+    fi
+    touch "$STATE/destroyed-$2"; exit 0 ;;
+  create|push) exit 0 ;;
   exec)
     shift; ctid="$1"; shift; [[ "$1" == "--" ]] && shift
     case "$*" in
@@ -173,6 +185,17 @@ if command -v script >/dev/null 2>&1; then
 else
   echo "HINWEIS: 'script' fehlt - interaktive Prompt-/Menue-Tests uebersprungen"
 fi
+
+# --- Fall 9: FORCE=1 auf laufendem CT 104 -> erst stoppen, dann destroy ------
+rm -rf "$TMP/state"
+run_case "FORCE=1 mit laufendem CT" FORCE=1 LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp
+grep -q "pct stop 104" "$LOG" || fail "FORCE: pct stop vor destroy fehlt"
+grep -q "pct destroy 104 --purge" "$LOG" || fail "FORCE: pct destroy fehlt"
+STOPLINE="$(grep -n "pct stop 104" "$LOG" | head -n1 | cut -d: -f1)"
+DESTLINE="$(grep -n "pct destroy 104 --purge" "$LOG" | head -n1 | cut -d: -f1)"
+(( STOPLINE < DESTLINE )) || fail "pct stop muss VOR pct destroy laufen"
+grep -q "pct create 100" "$LOG" || fail "FORCE: neuer CT 100 nicht erstellt"
+echo "OK: Fall 9 (FORCE=1 stoppt laufenden CT 104 vor destroy)"
 
 echo
 echo "ALLE MOCK-TESTS GRUEN"

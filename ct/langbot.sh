@@ -223,6 +223,15 @@ fi
 
 if [[ "$FORCE" == "1" && -n "$EXISTING" ]]; then
   msg_warn "FORCE=1 -> zerstoere bestehenden Container $EXISTING (inkl. Daten)."
+  # pct destroy verweigert bei laufendem Container -> vorher sauber stoppen
+  if pct status "$EXISTING" 2>/dev/null | grep -q "status: running"; then
+    msg_info "Stoppe Container $EXISTING vor dem Loeschen ..."
+    pct stop "$EXISTING" >/dev/null 2>&1 || pct shutdown "$EXISTING" --timeout 30 >/dev/null 2>&1 || true
+    for _ in $(seq 1 30); do
+      pct status "$EXISTING" 2>/dev/null | grep -q "status: stopped" && break
+      sleep 1
+    done
+  fi
   pct destroy "$EXISTING" --purge
   EXISTING=""
 fi
