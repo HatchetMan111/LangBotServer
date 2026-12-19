@@ -216,7 +216,7 @@ vor, falls vorhanden.
 ```
 ct/langbot.sh                 Host-Installer: Abfragen, pveam, pct create, Menue/Update
 install/langbot-install.sh    In-CT-Installer: Release, uv sync, systemd, /usr/local/sbin/langbot-update
-test/mock-run.sh              Mock-Test ohne echten Proxmox (8 Faelle inkl. pty-Prompts + Update-Menue)
+test/mock-run.sh              Mock-Test ohne echten Proxmox (9 Faelle inkl. pty-Prompts, Update-Menue, FORCE-Stop)
 test/resolve-release-test.sh  Unit-Test fuer die Release-Versions-/URL-Erkennung
 ```
 
