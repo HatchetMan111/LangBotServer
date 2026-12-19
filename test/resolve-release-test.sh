@@ -9,7 +9,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 INNER="$ROOT/install/langbot-install.sh"
 
 UPSTREAM_REPO="langbot-app/LangBot"
+# shellcheck disable=SC2034  # werden im per eval geladenen resolve_release verwendet
 API_LATEST="https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest"
+# shellcheck disable=SC2034
 PINNED_VERSION=""
 msg_error() { printf 'ERR %s\n' "$*" >&2; }
 die() { msg_error "$1"; exit 1; }

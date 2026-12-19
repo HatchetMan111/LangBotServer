@@ -16,10 +16,15 @@ cat > "$TMP/bin/pct" <<'EOF'
 echo "pct $*" >> "$MOCK_LOG"
 case "$1" in
   status)
-    # CT 120 gilt als belegt, alle anderen frei; Status fuer erstellte tut simulating
+    # CT 120 gilt als belegt; CT 104 ist ein bestehender langbot-Container
+    # (abschaltbar mit MOCK_EXISTING=0 fuer den Frisch-Install-Test)
+    if [[ "${MOCK_EXISTING:-1}" == "1" && "$2" == "104" ]]; then echo "status: running"; exit 0; fi
     [[ "$2" == "120" ]] && exit 0 || exit 1 ;;
-  list) echo "VMID       Status     Lock         Name" ;;
-  config) echo "hostname: somethingelse" ;;
+  list)
+    printf 'VMID       Status     Lock         Name\n'
+    [[ "${MOCK_EXISTING:-1}" == "1" ]] && printf '104        running                 langbot\n' ;;
+  config)
+    if [[ "${MOCK_EXISTING:-1}" == "1" && "$2" == "104" ]]; then echo "hostname: langbot"; else echo "hostname: somethingelse"; fi ;;
   create|start|destroy|push) exit 0 ;;
   exec)
     shift; ctid="$1"; shift; [[ "$1" == "--" ]] && shift
@@ -129,6 +134,45 @@ run_case "Verwaistes Volume ueberspringen" \
   LANGBOT_CTID=131 LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp
 grep -q "pct create 132" "$LOG" || fail "Nach Volume-Bump auf 132 erstellt, stattdessen: $(grep 'pct create' "$LOG" || true)"
 echo "OK: Fall 5 (verwaistes vm-131-disk-0 -> automatisch 132)"
+
+# --- Fall 6: Nicht-interaktiv + bestehender langbot-CT 104 -> Update-Pfad -----
+run_case "Update nicht-interaktiv" \
+  LANGBOT_STORAGE=local-lvm LANGBOT_IP=dhcp
+grep -q "pct push 104" "$LOG" || fail "Update: pct push 104 fehlt"
+grep -q "pct exec 104 -- env MODE=update" "$LOG" || fail "Update: MODE=update fehlt - nicht-interaktiver Update-Pfad kaputt"
+grep -q "pct create" "$LOG" && fail "Update: es darf kein pct create laufen"
+echo "OK: Fall 6 (nicht-interaktiv -> Update bestehender CT 104)"
+
+# --- Fall 7: Interaktive Abfragen werden wirklich gestellt (pty) --------------
+if command -v script >/dev/null 2>&1; then
+  : > "$LOG"
+  echo "=== Fall: Interaktive Prompts (pty) ==="
+  printf '\n140\n2048\n4\n16\nlocal-lvm\nvmbr0\ndhcp\n\n1\n5300\n' | \
+    script -qec "env -i PATH='$PATH' HOME='$HOME' MOCK_LOG='$LOG' MOCK_ROOT=1 MOCK_EXISTING=0 bash '$ROOT/ct/langbot.sh'" /dev/null \
+    > "$TMP/out7.log" 2>&1 \
+    || { tail -n 20 "$TMP/out7.log"; fail "interaktiver Lauf fehlgeschlagen"; }
+  sed -E 's/\x1B\[[0-9;]*m//g' "$TMP/out7.log" > "$TMP/out7.clean.log"
+  grep -q "RAM in MB" "$TMP/out7.clean.log" || fail "Prompt 'RAM in MB' fehlt - Defaults wurden nicht abgefragt"
+  grep -q "CPU-Kerne" "$TMP/out7.clean.log" || fail "Prompt 'CPU-Kerne' fehlt"
+  grep -q -- "--memory 2048" "$LOG" || fail "Eingabe RAM=2048 nicht uebernommen"
+  grep -q -- "--cores 4" "$LOG" || fail "Eingabe CPU=4 nicht uebernommen"
+  grep -q -- "--rootfs local-lvm:16" "$LOG" || fail "Eingabe Disk=16 nicht uebernommen"
+  grep -q "pct create 140" "$LOG" || fail "CT 140 nicht erstellt"
+  echo "OK: Fall 7 (Prompts erscheinen, Eingaben landen in pct create)"
+
+  # --- Fall 8: Interaktives Menue auf bestehendem CT 104 -> [1] Update -------
+  : > "$LOG"
+  echo "=== Fall: Interaktives Menue Update (pty) ==="
+  printf '\n1\n' | \
+    script -qec "env -i PATH='$PATH' HOME='$HOME' MOCK_LOG='$LOG' MOCK_ROOT=1 bash '$ROOT/ct/langbot.sh'" /dev/null \
+    > "$TMP/out8.log" 2>&1 \
+    || { tail -n 20 "$TMP/out8.log"; fail "Menue-Lauf fehlgeschlagen"; }
+  grep -q "pct exec 104 -- env MODE=update" "$LOG" || fail "Menue [1] hat Update nicht gestartet"
+  grep -q "pct destroy" "$LOG" && fail "Menue [1] darf nicht destruieren"
+  echo "OK: Fall 8 (Menue [1] -> Update CT 104)"
+else
+  echo "HINWEIS: 'script' fehlt - interaktive Prompt-/Menue-Tests uebersprungen"
+fi
 
 echo
 echo "ALLE MOCK-TESTS GRUEN"

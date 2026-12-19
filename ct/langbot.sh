@@ -90,17 +90,30 @@ on_error() {
 trap on_error ERR
 
 # --- Eingabe: immer ueber /dev/tty, damit der One-Liner per Pipe laeuft ----
-have_tty() { [[ -r /dev/tty ]] && { exec 9</dev/tty; } 2>/dev/null; }
+TTY_READY=""
+have_tty() {
+  [[ -n "$TTY_READY" ]] && return 0
+  if [[ -r /dev/tty ]] && { exec 9</dev/tty; } 2>/dev/null; then
+    TTY_READY=1
+    return 0
+  fi
+  return 1
+}
 read_tty() {
-  local prompt="$1" var="$2" default="${3:-}" reply=""
-  if [[ -n "${!var:-}" ]]; then return 0; fi          # Env-Override gewinnt
+  # $1=Prompt $2=Zielvariable $3=Default $4=Name der Env-Variable (Override)
+  local prompt="$1" var="$2" default="${3:-}" envvar="${4:-}" reply=""
+  # Nur ein EXPLIZIT gesetzter Env-Wert ueberspringt die Abfrage. (Frueher
+  # wurde ${!var} geprueft - die Variable traegt aber schon den Default,
+  # deshalb wurde fast nichts abgefragt.)
+  if [[ -n "$envvar" && -n "${!envvar:-}" ]]; then return 0; fi
+  if ! have_tty; then printf -v "$var" '%s' "$default"; return 0; fi
   if [[ -n "$default" ]]; then prompt="$prompt [$default]"; fi
   read -r -p "$prompt: " reply <&9 || reply=""
   printf -v "$var" '%s' "${reply:-$default}"
 }
 confirm_tty() {
   local prompt="$1" reply=""
-  if [[ ! -t 0 ]] && ! have_tty; then return 1; fi
+  have_tty || return 1
   read -r -p "$prompt (JA/N): " reply <&9 || reply=""
   [[ "$reply" == "JA" || "$reply" == "ja" ]]
 }
@@ -122,11 +135,12 @@ valid_int_range() { # $1=wert $2=name $3=min $4=max
   (( 10#$1 >= $3 && 10#$1 <= $4 )) || die "$2=$1 ausserhalb des Bereichs $3-$4."
 }
 
-# Eine ID gilt als belegt, wenn ein CT existiert ODER verwaiste Volumes
-# (vm-<id>-disk-*) auf dem Ziel-Storage liegen - pct create verweigert
+# Eine ID gilt als belegt, wenn ein CT oder eine VM existiert ODER verwaiste
+# Volumes (vm-<id>-disk-*) auf dem Ziel-Storage liegen - pct create verweigert
 # sonst mit "VM <id> already exists", obwohl pct status die ID nicht sieht.
 ct_id_taken() { # $1=ID $2=Storage (optional)
   pct status "$1" >/dev/null 2>&1 && return 0
+  command -v qm >/dev/null 2>&1 && qm status "$1" >/dev/null 2>&1 && return 0
   [[ -f "/etc/pve/nodes/$(hostname)/lxc/$1.conf" ]] && return 0
   if [[ -n "${2:-}" ]]; then
     pvesm list "$2" 2>/dev/null | grep -q ":vm-$1-disk-" && return 0
@@ -170,10 +184,21 @@ if have_tty; then read -r -p "Weiter? [Enter = ja, Ctrl-C = Abbruch] " _ <&9 || 
 # ===========================================================================
 # 2) Existierender langbot-Container? -> Menue mit Update
 # ===========================================================================
-EXISTING="$(existing_ctid_by_hostname "$APP_NAME" || true)"
+if [[ -n "$CTID" ]]; then
+  # Explizit gewuenschte CT-ID: nur DIESE ID auf Hostname "langbot" pruefen,
+  # damit ein bestehender Container mit anderer ID nicht ueberraschend
+  # umgebogen wird (die ID wird unten ggf. automatisch hochgezaehlt).
+  if pct config "$CTID" 2>/dev/null | grep -q "^hostname: ${APP_NAME}$"; then
+    EXISTING="$CTID"
+  else
+    EXISTING=""
+  fi
+else
+  EXISTING="$(existing_ctid_by_hostname "$APP_NAME" || true)"
+fi
 if [[ -n "$EXISTING" && "$FORCE" != "1" ]]; then
   msg_warn "Container '$APP_NAME' existiert bereits (CT $EXISTING)."
-  if [[ -z "${LANGBOT_CTID:-}" ]] && have_tty; then
+  if have_tty; then
     printf '%sWas moechtest du tun?%s\n' "$C_BOLD" "$C_RESET"
     printf '  [1] Update        LangBot im bestehenden CT auf die neueste Version bringen (Daten bleiben)\n'
     printf '  [2] Neuinstallation  CT %s zerstoeren (inkl. aller LangBot-Daten!) und frisch aufsetzen\n' "$EXISTING"
@@ -192,12 +217,7 @@ if [[ -n "$EXISTING" && "$FORCE" != "1" ]]; then
       *) : ;;  # 1 = Update (Default)
     esac
   else
-    msg_info "Kein TTY/keine Auswahl moeglich -> nichts zu tun."
-    msg_info "Update im CT ausloesen: pct exec $EXISTING -- /usr/local/sbin/langbot-update"
-    msg_info "Neuinstallation erzwingen mit: FORCE=1 <diese Datei erneut ausfuehren>"
-    IP="$(ct_ip "$EXISTING" || true)"
-    msg_ok "Web-UI: http://${IP:-<CT-IP>}:${APP_PORT}"
-    exit 0
+    msg_info "Nicht-interaktiv -> bestehenden Container aktualisieren (Update, Daten bleiben)."
   fi
 fi
 
@@ -211,14 +231,33 @@ fi
 if [[ -n "$EXISTING" ]]; then
   CTID="$EXISTING"
   msg_info "Update von LangBot in CT $CTID ..."
-  pct status "$CTID" | grep -q "status: running" || pct start "$CTID"
+  if ! pct status "$CTID" 2>/dev/null | grep -q "status: running"; then
+    msg_info "Starte gestoppten Container $CTID ..."
+    pct start "$CTID"
+    for _ in $(seq 1 30); do
+      [[ -n "$(ct_ip "$CTID" || true)" ]] && break
+      sleep 1
+    done
+  fi
+  # Port aus der CT-Konfiguration uebernehmen, falls nicht per Env vorgegeben
+  if [[ -z "${LANGBOT_PORT:-}" ]]; then
+    DETECTED_PORT="$(pct exec "$CTID" -- awk '/^api:/{f=1;next} /^[^[:space:]]/{f=0} f && /^[[:space:]]+port:/{print $2; exit}' /opt/langbot/data/config.yaml 2>/dev/null || true)"
+    if [[ "$DETECTED_PORT" =~ ^[0-9]+$ ]]; then APP_PORT="$DETECTED_PORT"; fi
+  fi
   TMPF="$(mktemp)"; trap 'rm -f "$TMPF"' EXIT
   curl -fsSL "$INNER_URL" -o "$TMPF" \
     || die "Inneres Install-Script konnte nicht von $INNER_URL geladen werden."
   pct push "$CTID" "$TMPF" /root/langbot-install.sh
   pct exec "$CTID" -- env MODE=update "LANGBOT_PORT=$APP_PORT" \
     "LANGBOT_VERSION=${LANGBOT_VERSION:-}" bash /root/langbot-install.sh
-  HTTP="$(pct exec "$CTID" -- curl -fsS -o /dev/null -w '%{http_code}' "http://localhost:${APP_PORT}/healthz" 2>/dev/null || true)"
+  # Warte auf /healthz - der Dienst kann beim ersten Start einige Minuten brauchen
+  msg_info "Warte auf /healthz (Port $APP_PORT) ..."
+  HTTP=""
+  for _ in $(seq 1 150); do
+    HTTP="$(pct exec "$CTID" -- curl -fsS -o /dev/null -w '%{http_code}' "http://localhost:${APP_PORT}/healthz" 2>/dev/null || true)"
+    [[ "$HTTP" == "200" ]] && break
+    sleep 2
+  done
   [[ "$HTTP" == "200" ]] || die "Update durch, aber /healthz antwortet nicht (HTTP ${HTTP:-keine}). Logs: pct exec $CTID -- journalctl -u $APP_NAME -n 60"
   IP="$(ct_ip "$CTID" || true)"
   msg_ok "Update fertig. Web-UI: http://${IP:-<CT-IP>}:${APP_PORT}"
@@ -228,14 +267,13 @@ fi
 # ===========================================================================
 # 3) Interaktive Abfragen (Env-Variablen haben Vorrang)
 # ===========================================================================
-have_tty || true
 if [[ -z "$CTID" ]]; then
   FREE_ID="$(next_free_ctid)"
-  read_tty "Container-ID (naechste freie: $FREE_ID)" CTID "$FREE_ID"
+  read_tty "Container-ID (naechste freie: $FREE_ID)" CTID "$FREE_ID" LANGBOT_CTID
 fi
-read_tty "RAM in MB (min. 2048, empfohlen 4096)" CT_MEMORY "$CT_MEMORY"
-read_tty "CPU-Kerne (1-32)" CT_CORES "$CT_CORES"
-read_tty "Disk in GB (min. 8, empfohlen 12-16)" CT_DISK "$CT_DISK"
+read_tty "RAM in MB (min. 2048, empfohlen 4096)" CT_MEMORY "$CT_MEMORY" LANGBOT_MEMORY
+read_tty "CPU-Kerne (1-32)" CT_CORES "$CT_CORES" LANGBOT_CORES
+read_tty "Disk in GB (min. 8, empfohlen 12-16)" CT_DISK "$CT_DISK" LANGBOT_DISK
 
 if [[ -z "$STORAGE" ]]; then
   mapfile -t STORAGES < <(pvesm status -content rootdir 2>/dev/null | awk 'NR>1 {print $1}')
@@ -245,17 +283,17 @@ if [[ -z "$STORAGE" ]]; then
   if [[ ${#STORAGES[@]} -gt 1 ]]; then
     printf '%sRootdir-Storages: %s%s\n' "$C_BOLD" "${STORAGES[*]}" "$C_RESET"
   fi
-  read_tty "Storage fuer rootdir (z. B. local-lvm oder data)" STORAGE "$DEFAULT_STORAGE"
+  read_tty "Storage fuer rootdir (z. B. local-lvm oder data)" STORAGE "$DEFAULT_STORAGE" LANGBOT_STORAGE
 fi
 
-read_tty "Linux-Bridge (z. B. vmbr0)" BRIDGE "$BRIDGE"
-read_tty "IP-Modus: dhcp ODER statisch als CIDR, z. B. 10.120.1.150/24" IP_MODE "$IP_MODE"
+read_tty "Linux-Bridge (z. B. vmbr0)" BRIDGE "$BRIDGE" LANGBOT_BRIDGE
+read_tty "IP-Modus: dhcp ODER statisch als CIDR, z. B. 10.120.1.150/24" IP_MODE "$IP_MODE" LANGBOT_IP
 if [[ "$IP_MODE" != "dhcp" ]]; then
-  read_tty "Gateway (nur fuer statische IP)" GW "$GW"
+  read_tty "Gateway (nur fuer statische IP)" GW "$GW" LANGBOT_GW
 fi
-read_tty "Nameserver (leer = Standard)" DNS "$DNS"
-read_tty "Unprivileged? 1=ja (empfohlen) 0=nein" UNPRIVILEGED "$UNPRIVILEGED"
-read_tty "WebUI-Port" APP_PORT "$APP_PORT"
+read_tty "Nameserver (leer = Standard)" DNS "$DNS" LANGBOT_DNS
+read_tty "Unprivileged? 1=ja (empfohlen) 0=nein" UNPRIVILEGED "$UNPRIVILEGED" LANGBOT_UNPRIVILEGED
+read_tty "WebUI-Port" APP_PORT "$APP_PORT" LANGBOT_PORT
 
 # --- Validierung aller Eingaben --------------------------------------------
 valid_int_range "$CTID" "Container-ID" 100 9999

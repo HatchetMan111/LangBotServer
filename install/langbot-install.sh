@@ -136,7 +136,11 @@ chown "$SERVICE_USER:$SERVICE_USER" "$SERVICE_HOME"
 [[ "$ZIP_URL" == https://* ]] || die "Download-URL konnte nicht ermittelt werden (ZIP_URL='$ZIP_URL')."
 msg_info "LangBot-Version: ${TAG} (bisher: ${EXISTING_VERSION:-keine})"
 if [[ "$EFFECTIVE_MODE" == "update" && -n "$EXISTING_VERSION" && "$EXISTING_VERSION" == "$TAG" && -z "$PINNED_VERSION" ]]; then
-  msg_ok "Bereits auf der neuesten Version ($TAG). Nichts zu tun."
+  msg_ok "Bereits auf der neuesten Version ($TAG)."
+  if ! systemctl is-active --quiet "$APP_NAME"; then
+    msg_info "Dienst '$APP_NAME' ist nicht aktiv -> starte ihn ..."
+    systemctl start "$APP_NAME"
+  fi
   exit 0
 fi
 
@@ -256,12 +260,12 @@ fi
 
 # --- Health-Check (unauthentifizierter GET /healthz, vom Upstream so vorgesehen)
 # Erststart dauert gemessen ~6 Min (Importe + DB-Migrationen + Plugin-Runtime):
-# grosszuegig 10 Min warten, sonst meldet der Installer faelschlich einen Fehler,
+# grosszuegig 15 Min warten, sonst meldet der Installer faelschlich einen Fehler,
 # waehrend der Dienst in Wahrheit noch startet.
-msg_info "Warte auf /healthz (Port $PORT, bis zu 10 Min beim Erststart) ..."
+msg_info "Warte auf /healthz (Port $PORT, bis zu 15 Min beim Erststart) ..."
 HEALTH_OK=0
 ATTEMPT=0
-for _ in $(seq 1 300); do
+for _ in $(seq 1 450); do
   ATTEMPT=$((ATTEMPT + 1))
   if curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/healthz" 2>/dev/null; then
     HEALTH_OK=1; break
@@ -280,7 +284,9 @@ fi
 msg_ok "LangBot laeuft (Version $TAG, /healthz OK)."
 
 # --- Update-Skript im CT hinterlassen ----------------------------------------
-if [[ -f "$0" ]]; then
+# Nicht kopieren, wenn wir bereits als /usr/local/sbin/langbot-update laufen
+# (install auf dieselbe Datei wuerde mit "same file" fehlschlagen).
+if [[ -f "$0" && "$(readlink -f "$0")" != "/usr/local/sbin/langbot-update" ]]; then
   install -m 0755 "$0" /usr/local/sbin/langbot-update >/dev/null 2>&1 || true
 fi
 
