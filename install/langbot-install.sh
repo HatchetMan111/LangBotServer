@@ -77,23 +77,39 @@ if [[ "$MODE" == "install" && "$HAS_DATA" == 1 ]]; then
 fi
 
 # --- Version + Download-URL vom offiziellen Upstream ermitteln -------------
+# WICHTIG: kein GitHub-API-Call als Hauptweg - die unauthentifizierte API ist
+# auf 60 Anfragen/Stunde pro IP limitiert (auf dem Host schnell erreicht -> 403).
+# /releases/latest leitet ohne API auf /releases/tag/<tag> um, die
+# expanded_assets-Seite listet die Asset-Namen. API nur noch als Fallback.
 resolve_release() {
-  local json tag asset_url
+  local tag asset_url
   if [[ -n "$PINNED_VERSION" ]]; then
     tag="$PINNED_VERSION"; [[ "$tag" == v* ]] || tag="v${tag}"
-    json="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${tag}")" \
-      || die "Release $tag bei $UPSTREAM_REPO nicht gefunden."
   else
     # Logs auf stderr: stdout dieser Funktion wird vom Aufrufer als
     # "TAG\nURL" geparst und darf nicht mit Log-Zeilen vermischt werden.
-    msg_info "Ermittle neueste stabile LangBot-Version (${API_LATEST}) ..." >&2
-    json="$(curl -fsSL "$API_LATEST")" \
-      || die "Konnte neueste Version nicht von GitHub laden."
-    tag="$(jq -r .tag_name <<<"$json")"
+    msg_info "Ermittle neueste stabile LangBot-Version ..." >&2
+    local redirect
+    redirect="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${UPSTREAM_REPO}/releases/latest" 2>/dev/null || true)"
+    tag="${redirect##*/}"
+    if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+      local api_json
+      api_json="$(curl -fsSL "$API_LATEST" 2>/dev/null || true)"
+      if [[ "$api_json" == \{* ]]; then
+        tag="$(jq -r '.tag_name // empty' <<<"$api_json" 2>/dev/null || true)"
+      fi
+    fi
   fi
-  [[ -n "$tag" && "$tag" != "null" ]] || die "Keine Version ermittelt."
-  asset_url="$(jq -r '.assets[] | select(.name | test("-all\\.zip$")) | .browser_download_url' <<<"$json" | head -n1)"
-  if [[ -z "$asset_url" || "$asset_url" == "null" ]]; then
+  [[ -n "$tag" && "$tag" != "null" && "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]] \
+    || die "Konnte neueste Version nicht ermitteln (GitHub nicht erreichbar). Tipp: LANGBOT_VERSION=v4.12.3 setzen."
+
+  # Asset-Namen ohne API bestimmen; Fallback: erwarteter Standardname
+  local assets_page asset_name
+  assets_page="$(curl -fsSL "https://github.com/${UPSTREAM_REPO}/releases/expanded_assets/${tag}" 2>/dev/null || true)"
+  asset_name="$(grep -oE 'langbot-[^"/]+-all\.zip' <<<"$assets_page" | head -n1 || true)"
+  if [[ -n "$asset_name" ]]; then
+    asset_url="https://github.com/${UPSTREAM_REPO}/releases/download/${tag}/${asset_name}"
+  else
     asset_url="https://github.com/${UPSTREAM_REPO}/releases/download/${tag}/langbot-${tag}-all.zip"
   fi
   printf '%s\n%s\n' "$tag" "$asset_url"
